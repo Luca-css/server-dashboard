@@ -1,71 +1,31 @@
 <?php
-function ps(string $cmd): string {
-    return shell_exec("powershell -NoProfile -ExecutionPolicy Bypass -Command \"$cmd\"") ?? '';
+
+declare(strict_types=1);
+
+require_once __DIR__ . '/bootstrap.php';
+
+use LucaCss\ServerDashboard\Collector;
+use LucaCss\ServerDashboard\Metrics;
+
+function e(mixed $value): string {
+    return htmlspecialchars((string) ($value ?? ''), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
 }
 
-function getMetrics(): array {
-    $m = [];
+$m = (new Collector())->collect();
 
-    // CPU
-    try {
-        $cpu = json_decode(ps('Get-CimInstance Win32_Processor | Select-Object Name,LoadPercentage,NumberOfCores,NumberOfLogicalProcessors | ConvertTo-Json'), true);
-        $m['cpu'] = is_array($cpu) ? (isset($cpu[0]) ? $cpu[0] : $cpu) : ['LoadPercentage' => 0, 'Name' => 'N/A'];
-    } catch (Exception $e) { $m['cpu'] = ['LoadPercentage' => 0, 'Name' => 'N/A']; }
-
-    // RAM
-    try {
-        $os = json_decode(ps('Get-CimInstance Win32_OperatingSystem | Select-Object TotalVisibleMemorySize,FreePhysicalMemory | ConvertTo-Json'), true);
-        $total = ($os['TotalVisibleMemorySize'] ?? 0) / 1024 / 1024;
-        $free  = ($os['FreePhysicalMemory']     ?? 0) / 1024 / 1024;
-        $m['ram'] = ['total_gb' => round($total, 1), 'free_gb' => round($free, 1),
-                     'used_gb'  => round($total - $free, 1), 'pct' => $total > 0 ? round(($total-$free)/$total*100) : 0];
-    } catch (Exception $e) { $m['ram'] = ['total_gb'=>0,'free_gb'=>0,'used_gb'=>0,'pct'=>0]; }
-
-    // Disks
-    try {
-        $disks = json_decode(ps('Get-PSDrive -PSProvider FileSystem | Select-Object Name,Used,Free | ConvertTo-Json'), true);
-        if (!isset($disks[0])) $disks = [$disks];
-        $m['disks'] = array_map(fn($d) => [
-            'name'    => $d['Name'] ?? '?',
-            'used_gb' => round(($d['Used'] ?? 0) / 1073741824, 1),
-            'free_gb' => round(($d['Free'] ?? 0) / 1073741824, 1),
-            'total_gb'=> round((($d['Used'] ?? 0) + ($d['Free'] ?? 0)) / 1073741824, 1),
-            'pct'     => ($d['Used'] + $d['Free']) > 0 ? round($d['Used'] / ($d['Used'] + $d['Free']) * 100) : 0
-        ], array_filter($disks, fn($d) => !empty($d['Name'])));
-    } catch (Exception $e) { $m['disks'] = []; }
-
-    // Uptime
-    try {
-        $boot = ps('(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString("yyyy-MM-dd HH:mm:ss")');
-        $diff = time() - strtotime(trim($boot));
-        $m['uptime'] = sprintf('%dd %dh %dm', intdiv($diff,86400), intdiv($diff%86400,3600), intdiv($diff%3600,60));
-    } catch (Exception $e) { $m['uptime'] = 'N/A'; }
-
-    // Services
-    try {
-        $svcs = json_decode(ps('Get-Service | Where-Object {$_.StartType -ne "Disabled"} | Select-Object Name,DisplayName,Status | Sort-Object Status,Name | Select-Object -First 20 | ConvertTo-Json'), true);
-        if (!isset($svcs[0])) $svcs = [$svcs];
-        $m['services'] = $svcs;
-    } catch (Exception $e) { $m['services'] = []; }
-
-    $m['hostname']  = trim(ps('$env:COMPUTERNAME'));
-    $m['generated'] = date('d/m/Y H:i:s');
-    return $m;
-}
-
-if (isset($_GET['format']) && $_GET['format'] === 'json') {
-    header('Content-Type: application/json');
-    echo json_encode(getMetrics());
+if (($_GET['format'] ?? '') === 'json') {
+    header('Content-Type: application/json; charset=utf-8');
+    header('X-Content-Type-Options: nosniff');
+    echo json_encode($m, JSON_UNESCAPED_UNICODE);
     exit;
 }
 
-$m = getMetrics();
-$cpu_pct  = $m['cpu']['LoadPercentage'] ?? 0;
-$cpu_name = $m['cpu']['Name'] ?? 'N/A';
+$cpu_pct  = $m['cpu']['LoadPercentage'];
+$cpu_name = $m['cpu']['Name'];
 ?>
 <!DOCTYPE html><html lang="pt-BR"><head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Server Dashboard — <?= htmlspecialchars($m['hostname']) ?></title>
+<title>Server Dashboard — <?= e($m['hostname']) ?></title>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
 body{font-family:'Segoe UI',sans-serif;background:#020c1b;color:#c9d1d9}
@@ -102,22 +62,22 @@ footer{text-align:center;padding:16px;color:#484f58;font-size:.72rem}
 </style></head><body>
 <header>
   <div class="logo">_ <span>Server</span> Dashboard</div>
-  <div class="refresh-info">Host: <strong style="color:#00d4ff"><?= htmlspecialchars($m['hostname']) ?></strong>
-    &nbsp;·&nbsp; <?= $m['generated'] ?> &nbsp;·&nbsp; <span id="countdown">auto-refresh em 10s</span></div>
+  <div class="refresh-info">Host: <strong style="color:#00d4ff"><?= e($m['hostname']) ?></strong>
+    &nbsp;·&nbsp; <?= e($m['generated']) ?> &nbsp;·&nbsp; <span id="countdown">auto-refresh em 10s</span></div>
 </header>
 <div class="container">
   <div class="cards">
     <!-- CPU -->
-    <?php $cc = $cpu_pct >= 90 ? 'danger' : ($cpu_pct >= 70 ? 'warn' : ''); ?>
+    <?php $cc = Metrics::statusClass($cpu_pct, Metrics::CPU_THRESHOLDS); ?>
     <div class="card <?= $cc ?>">
       <div class="card-label">CPU</div>
       <div class="card-value"><?= $cpu_pct ?>%</div>
       <div class="bar-bg"><div class="bar-fill <?= $cc ?>" style="width:<?= $cpu_pct ?>%"></div></div>
-      <div class="card-sub"><?= htmlspecialchars(substr($cpu_name, 0, 40)) ?></div>
+      <div class="card-sub"><?= e(mb_substr($cpu_name, 0, 40)) ?></div>
     </div>
 
     <!-- RAM -->
-    <?php $rc = ($m['ram']['pct']??0) >= 90 ? 'danger' : (($m['ram']['pct']??0) >= 75 ? 'warn' : ''); ?>
+    <?php $rc = Metrics::statusClass($m['ram']['pct'], Metrics::RAM_THRESHOLDS); ?>
     <div class="card <?= $rc ?>">
       <div class="card-label">Memória RAM</div>
       <div class="card-value"><?= $m['ram']['used_gb'] ?> GB</div>
@@ -128,13 +88,13 @@ footer{text-align:center;padding:16px;color:#484f58;font-size:.72rem}
     <!-- Uptime -->
     <div class="card">
       <div class="card-label">Uptime</div>
-      <div class="card-value" style="font-size:1.3rem"><?= $m['uptime'] ?></div>
+      <div class="card-value" style="font-size:1.3rem"><?= e($m['uptime']) ?></div>
       <div class="card-sub">desde o último boot</div>
     </div>
 
     <!-- Disk C: -->
-    <?php $disk = array_values(array_filter($m['disks'], fn($d) => $d['name'] === 'C'))[0] ?? null; ?>
-    <?php if ($disk): $dc = $disk['pct'] >= 90 ? 'danger' : ($disk['pct'] >= 75 ? 'warn' : ''); ?>
+    <?php $disk = Metrics::findDisk($m['disks'], 'C'); ?>
+    <?php if ($disk): $dc = Metrics::statusClass($disk['pct'], Metrics::DISK_THRESHOLDS); ?>
     <div class="card <?= $dc ?>">
       <div class="card-label">Disco C:</div>
       <div class="card-value"><?= $disk['used_gb'] ?> GB</div>
@@ -150,9 +110,9 @@ footer{text-align:center;padding:16px;color:#484f58;font-size:.72rem}
     <div class="section-title">Volumes de Disco</div>
     <table><thead><tr><th>Drive</th><th>Usado (GB)</th><th>Livre (GB)</th><th>Total (GB)</th><th>Uso</th></tr></thead>
     <tbody><?php foreach ($m['disks'] as $d):
-      $bc = $d['pct'] >= 90 ? 'danger' : ($d['pct'] >= 75 ? 'warn' : ''); ?>
+      $bc = Metrics::statusClass($d['pct'], Metrics::DISK_THRESHOLDS); ?>
     <tr>
-      <td><?= htmlspecialchars($d['name']) ?>:</td>
+      <td><?= e($d['name']) ?>:</td>
       <td><?= $d['used_gb'] ?></td>
       <td><?= $d['free_gb'] ?></td>
       <td><?= $d['total_gb'] ?></td>
@@ -168,30 +128,28 @@ footer{text-align:center;padding:16px;color:#484f58;font-size:.72rem}
     <div class="section-title">Serviços</div>
     <table><thead><tr><th>Nome</th><th>Display</th><th>Status</th></tr></thead>
     <tbody id="svc-body">
-    <?php foreach (($m['services'] ?? []) as $s):
-      $run = ($s['Status'] ?? '') == 'Running'; ?>
+    <?php foreach ($m['services'] as $s):
+      $run = $s['running']; ?>
     <tr>
-      <td><?= htmlspecialchars($s['Name'] ?? '') ?></td>
-      <td><?= htmlspecialchars($s['DisplayName'] ?? '') ?></td>
+      <td><?= e($s['Name']) ?></td>
+      <td><?= e($s['DisplayName']) ?></td>
       <td><span class="dot <?= $run ? 'dot-run' : 'dot-stop' ?>"></span><?= $run ? 'Running' : 'Stopped' ?></td>
     </tr>
     <?php endforeach ?></tbody></table>
   </div>
 </div>
-<footer>Server Dashboard · PHP · <?= $m['hostname'] ?></footer>
+<footer>Server Dashboard · PHP · <?= e($m['hostname']) ?></footer>
 
 <script>
 let t = 10
 const el = document.getElementById('countdown')
-setInterval(() => {
+const timer = setInterval(() => {
   t--
   el.textContent = `auto-refresh em ${t}s`
   if (t <= 0) {
-    fetch('?format=json').then(r=>r.json()).then(m => {
-      document.querySelector('.card-value').textContent = (m.cpu?.LoadPercentage||0)+'%'
-      t = 10
-      el.textContent = 'auto-refresh em 10s'
-    })
+    el.textContent = 'atualizando…'
+    clearInterval(timer)
+    location.reload()
   }
 }, 1000)
 </script>
